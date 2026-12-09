@@ -1,0 +1,177 @@
+// Verification tool: proves the Oxomic cloud layer works end-to-end
+// against a mock Supabase (REST + Storage) server.
+// Run: VITE_DIVINE_KEY=<throwaway> node scripts/cloud-mock-test.mjs
+// (builds the project with VITE_SUPABASE_URL=http://127.0.0.1:<port>)
+// This is NOT run by `npm test` — it is a manual verification aid.
+import { createServer } from "node:http";
+import { readFileSync, existsSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { execSync } from "node:child_process";
+import { webcrypto } from "node:crypto";
+import vm from "node:vm";
+import { JSDOM } from "jsdom";
+
+const root = "/home/hatch/workspace/github-projects/oxomic";
+const dist = join(root, "dist");
+const testKey = process.env.VITE_DIVINE_KEY || "mock-cloud-test-key";
+let failCount = 0;
+function fail(m) { console.error("[mock] FAIL: " + m); failCount++; }
+function ok(m) { console.log("[mock] ok: " + m); }
+
+// ---- Mock Supabase (in-memory) ----
+const store = { row: null, files: new Map() };
+const server = createServer(async (req, res) => {
+  const u = new URL(req.url, "http://x");
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const body = Buffer.concat(chunks);
+  if (u.pathname === "/rest/v1/oxomic_vault") {
+    if (req.method === "GET") {
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify(store.row ? [store.row] : []));
+      return;
+    }
+    if (req.method === "POST") {
+      const row = JSON.parse(body.toString());
+      store.row = { id: row.id, salt: row.salt, ciphertext: row.ciphertext };
+      res.statusCode = 201;
+      res.end(JSON.stringify(store.row));
+      return;
+    }
+  }
+  if (u.pathname.startsWith("/storage/v1/object/vault-files/")) {
+    const path = decodeURIComponent(u.pathname.slice("/storage/v1/object/vault-files/".length));
+    if (req.method === "POST") { store.files.set(path, body); res.statusCode = 200; res.end(JSON.stringify({ Key: path })); return; }
+    if (req.method === "GET") {
+      if (!store.files.has(path)) { res.statusCode = 404; res.end("not found"); return; }
+      res.statusCode = 200; res.end(store.files.get(path)); return;
+    }
+    if (req.method === "DELETE") { store.files.delete(path); res.statusCode = 200; res.end("{}"); return; }
+  }
+  res.statusCode = 404; res.end("no route");
+});
+await new Promise((r) => server.listen(0, "127.0.0.1", r));
+const port = server.address().port;
+const base = `http://127.0.0.1:${port}`;
+console.log(`[mock] mock Supabase listening on ${base}`);
+
+// ---- Build the site pointed at the mock ----
+execSync(`VITE_DIVINE_KEY=${testKey} VITE_SUPABASE_URL=${base} VITE_SUPABASE_ANON_KEY=test-anon-key npm run build`, { cwd: root, stdio: "pipe" });
+ok("build with mock Supabase config succeeded");
+const appJs = readFileSync(join(dist, "app.js"), "utf8");
+if (appJs.includes("__SUPABASE_URL__") || appJs.includes("__SUPABASE_ANON_KEY__")) fail("supabase placeholders leaked into dist/app.js");
+if (!appJs.includes(base)) fail("built app.js does not contain the mock Supabase URL");
+
+// ---- Unit: cloud.js + crypto.js round-trip over real fetch ----
+const sandbox = {
+  window: {}, crypto: webcrypto, fetch: globalThis.fetch,
+  btoa: (s) => Buffer.from(s, "latin1").toString("base64"),
+  atob: (s) => Buffer.from(s, "base64").toString("latin1"),
+  TextEncoder, TextDecoder,
+};
+vm.createContext(sandbox);
+for (const f of ["crypto.js", "cloud.js"]) vm.runInContext(readFileSync(join(dist, f), "utf8"), sandbox);
+const C = sandbox.window.OxomicCrypto, Cloud = sandbox.window.OxomicCloud;
+
+const salt = C.b64encode(C.randomBytes(16));
+const key = await C.deriveKey(testKey, C.b64decode(salt));
+const vaultData = { folders: [{ id: "f1", name: "Notes" }], items: [{ id: "i1", type: "note", title: "secret note", body: "my private words" }] };
+const envelope = await C.encryptJson(testKey, salt, vaultData);
+await Cloud.saveVaultRow(base, "test-anon-key", salt, envelope);
+const row = await Cloud.fetchVaultRow(base, "test-anon-key");
+if (!row || row.ciphertext !== envelope) fail("vault row round-trip mismatch");
+if (row.ciphertext.includes("secret note") || row.ciphertext.includes("my private words")) fail("PLAINTEXT LEAKED in vault row");
+ok("vault row round-trip via mock REST (ciphertext only, no plaintext)");
+const back = await C.decryptJson(testKey, row.ciphertext);
+if (JSON.stringify(back.value) !== JSON.stringify(vaultData)) fail("vault decrypt mismatch");
+ok("vault row decrypts back exactly");
+
+const fileBytes = new TextEncoder().encode("TOP SECRET file contents");
+const encFile = await C.encryptFileBytes(key, fileBytes);
+await Cloud.uploadFile(base, "test-anon-key", "files/abc123", C.b64decode(encFile.ct), "application/octet-stream");
+const stored = store.files.get("files/abc123");
+if (!stored || stored.toString("latin1").includes("TOP SECRET")) fail("PLAINTEXT LEAKED in stored file blob");
+const dl = await Cloud.downloadFile(base, "test-anon-key", "files/abc123");
+const decFile = await C.decryptFileBytes(key, encFile.iv, C.b64encode(new Uint8Array(dl)));
+if (Buffer.compare(Buffer.from(decFile), Buffer.from(fileBytes)) !== 0) fail("file round-trip mismatch");
+ok("file blob round-trip via mock Storage (ciphertext only, no plaintext)");
+
+// ---- UI: full flow in jsdom against the mock ----
+async function bootDom() {
+  const html = readFileSync(join(dist, "index.html"), "utf8");
+  const dom = new JSDOM(html, { url: "https://oxomic.vercel.app/", runScripts: "dangerously", pretendToBeVisual: true });
+  const { window } = dom;
+  window.scrollTo = () => {};
+  window.fetch = globalThis.fetch; // jsdom has no fetch; give it Node's
+  // jsdom has no WebCrypto subtle (its window.crypto is a getter-only
+  // property), so define Node's webcrypto on the window. Real browsers
+  // have window.crypto.subtle natively — this is test-env only.
+  Object.defineProperty(window, "crypto", { value: webcrypto, configurable: true, writable: true });
+  for (const src of ["articles.js", "crypto.js", "cloud.js", "app.js"].map((f) => readFileSync(join(dist, f), "utf8"))) {
+    const s = window.document.createElement("script");
+    s.textContent = src;
+    window.document.body.appendChild(s);
+  }
+  window.document.dispatchEvent(new window.Event("DOMContentLoaded", { bubbles: true }));
+  await new Promise((r) => setTimeout(r, 100));
+  return { window, doc: window.document };
+}
+async function unlock(doc, keyVal) {
+  const q = (s) => doc.querySelector(s);
+  for (let i = 0; i < 5; i++) q("#siteTitle").click();
+  q("#keyInput").value = keyVal;
+  q("#keySubmit").click();
+  for (let i = 0; i < 100; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    if (doc.querySelectorAll("#folderGrid .folder-card").length === 10) return true;
+    if (!q("#vaultApp").classList.contains("hidden") && q("#keyError") && !q("#keyError").classList.contains("hidden") && q("#keyModal").classList.contains("hidden") === false) return false;
+  }
+  return doc.querySelectorAll("#folderGrid .folder-card").length === 10;
+}
+
+store.row = null; store.files.clear();
+{
+  const { doc } = await bootDom();
+  const q = (s) => doc.querySelector(s);
+  if (!await unlock(doc, testKey)) fail("cloud-mode unlock did not open the vault in jsdom");
+  const mode = (q("#vaultMode") && q("#vaultMode").textContent) || "";
+  if (!mode.includes("Cloud sync")) fail(`vault mode badge does not say Cloud sync: "${mode}"`);
+  ok(`cloud-mode unlock works, badge: "${mode}"`);
+  // Add a note through the UI: open first folder, add note, save.
+  doc.querySelector("#folderGrid .folder-card").click();
+  await new Promise((r) => setTimeout(r, 50));
+  [...doc.querySelectorAll("#folderView [data-add]")].find((b) => b.dataset.add === "note").click();
+  doc.querySelector("#fTitle").value = "cloud note title";
+  doc.querySelector("#fBody").value = "written on device one";
+  doc.querySelector("#itemSave").click();
+  // Wait until the mock server has the new row containing the note (encrypted).
+  let synced = false;
+  for (let i = 0; i < 60; i++) {
+    await new Promise((r) => setTimeout(r, 50));
+    if (store.row) {
+      const d = await C.decryptJson(testKey, store.row.ciphertext);
+      if (d.value.items.some((it) => it.title === "cloud note title")) { synced = true; break; }
+    }
+  }
+  if (!synced) fail("note added in UI did not reach the cloud row");
+  ok("note added in the UI synced to the cloud row (encrypted)");
+  if (store.row.ciphertext.includes("cloud note title")) fail("PLAINTEXT LEAKED: note title in cloud row");
+  ok("cloud row contains no plaintext of the note");
+}
+// Fresh page load = "another device": the note must be there after unlock.
+{
+  const { doc } = await bootDom();
+  if (!await unlock(doc, testKey)) fail("second-device unlock did not open the vault");
+  const titles = [...doc.querySelectorAll("#folderGrid .folder-card")].map((f) => f.textContent);
+  // Open the folder and look for the note row.
+  doc.querySelector("#folderGrid .folder-card").click();
+  await new Promise((r) => setTimeout(r, 100));
+  const rows = [...doc.querySelectorAll("#folderItems .item-row")].map((el) => el.textContent);
+  if (!rows.some((t) => t.includes("cloud note title"))) fail("note from device one NOT visible on device two: " + JSON.stringify(rows));
+  ok("second-device unlock shows the note added on device one — cross-device sync works");
+}
+
+server.close();
+if (failCount) { console.error(`[mock] ${failCount} FAILURES`); process.exit(1); }
+console.log("[mock] ALL MOCK-CLOUD CHECKS PASSED");

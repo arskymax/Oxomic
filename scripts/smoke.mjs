@@ -1,0 +1,196 @@
+// Smoke test for the Oxomic build (dist/).
+// Loads the built page in jsdom (scripts evaluated manually so no network
+// is needed), checks the blog renders, the 5-click trigger opens the key
+// panel, a wrong key is rejected, and the configured key opens the vault.
+// Uses a test key passed via env — the real vault key is never written here.
+//
+// Cloud honesty: when the build has no Supabase config (the usual local
+// run), the test must report "cloud not configured" and check the vault
+// says "Local-only mode" — it never fakes a cloud test. The encryption
+// helpers are round-trip tested separately in Node (below).
+import { readFileSync, existsSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { webcrypto } from "node:crypto";
+import vm from "node:vm";
+import { JSDOM, VirtualConsole } from "jsdom";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const dist = join(root, "dist");
+const testKey = process.env.SMOKE_KEY || "smoke-test-key";
+
+function fail(msg) { console.error(`[smoke] FAIL: ${msg}`); process.exit(1); }
+function ok(msg) { console.log(`[smoke] ok: ${msg}`); }
+
+for (const f of ["index.html", "app.js", "articles.js", "styles.css", "crypto.js", "cloud.js"]) {
+  if (!existsSync(join(dist, f))) fail(`dist/${f} missing — did you run the build?`);
+}
+
+// Cloud configuration state of THIS build (from the injected placeholders).
+const cloudConfigured = !readFileSync(join(dist, "app.js"), "utf8").includes('const SUPABASE_URL = "";');
+if (cloudConfigured) {
+  console.log("[smoke] note: build has Supabase config — cloud paths are live, not tested here");
+} else {
+  console.log("[smoke] cloud not configured — running local-only checks (no cloud test faked)");
+}
+const html = readFileSync(join(dist, "index.html"), "utf8");
+const appJs = readFileSync(join(dist, "app.js"), "utf8");
+if (appJs.includes("__DIVINE_KEY__")) fail("placeholder leaked into dist/app.js");
+if (!appJs.includes(testKey)) fail("build did not inject the configured key");
+ok("build injected the configured key into dist/app.js (placeholder gone)");
+
+// Capture any page/script error — the final build must run with zero console errors.
+const pageErrors = [];
+const vc = new VirtualConsole();
+vc.on("jsdomError", (e) => pageErrors.push(String((e && e.message) || e)));
+vc.on("error", (...a) => pageErrors.push(a.map(String).join(" ")));
+const dom = new JSDOM(html, { url: "https://oxomic.vercel.app/", runScripts: "dangerously", pretendToBeVisual: true, virtualConsole: vc });
+const { window } = dom;
+const doc = window.document;
+window.scrollTo = () => {}; // jsdom does not implement scrolling
+for (const src of [readFileSync(join(dist, "articles.js"), "utf8"), readFileSync(join(dist, "crypto.js"), "utf8"), readFileSync(join(dist, "cloud.js"), "utf8"), appJs]) {
+  const s = doc.createElement("script");
+  s.textContent = src;
+  doc.body.appendChild(s);
+}
+doc.dispatchEvent(new window.Event("DOMContentLoaded", { bubbles: true }));
+await new Promise((r) => setTimeout(r, 100));
+const q = (s) => doc.querySelector(s);
+
+if (!q("#siteTitle") || q("#siteTitle").textContent.trim() !== "Oxomic") fail("site title is not Oxomic");
+if (!doc.querySelectorAll("#categoryChips .chip").length) fail("category chips did not render");
+if (!doc.querySelectorAll("#view .card").length) fail("no article cards rendered");
+ok(`blog renders (${doc.querySelectorAll("#view .card").length} article cards, ${doc.querySelectorAll("#categoryChips .chip").length} category chips)`);
+
+// 2 clicks must NOT open the panel
+q("#siteTitle").click(); q("#siteTitle").click();
+if (!q("#keyModal").classList.contains("hidden")) fail("key panel opened after only 2 clicks");
+ok("2 clicks do not open the key panel");
+
+// 5 quick clicks open the panel
+for (let i = 0; i < 5; i++) q("#siteTitle").click();
+if (q("#keyModal").classList.contains("hidden")) fail("key panel did not open after 5 quick clicks");
+ok("5 quick clicks open the vault key panel");
+
+// Wrong key rejected
+q("#keyInput").value = "wrong-key";
+q("#keySubmit").click();
+if (q("#keyError").classList.contains("hidden")) fail("wrong key was not rejected");
+ok("wrong key rejected");
+
+// Correct key opens the vault (this dist was built with SMOKE_KEY).
+// openVault is async (it loads/syncs the vault first), so wait for the
+// folders to render before asserting on them.
+q("#keyInput").value = testKey;
+q("#keySubmit").click();
+if (q("#vaultApp").classList.contains("hidden")) fail("correct key did not open the vault");
+if (!q("#blogApp").classList.contains("hidden")) fail("blog still visible after vault opened");
+let foldersReady = false;
+for (let i = 0; i < 60; i++) {
+  await new Promise((r) => setTimeout(r, 50));
+  if (doc.querySelectorAll("#folderGrid .folder-card").length === 10) { foldersReady = true; break; }
+  if (q("#vaultApp").classList.contains("hidden")) break; // open failed (error path)
+}
+if (!foldersReady) fail("vault did not render 10 folders after unlock");
+const folders = doc.querySelectorAll("#folderGrid .folder-card");
+if (folders.length !== 10) fail(`expected 10 folders, found ${folders.length}`);
+ok(`vault opens with 10 folders (${[...folders].map((f) => f.querySelector(".folder-card-name").textContent).join(", ")})`);
+
+// The vault must report its storage mode honestly.
+const modeText = (q("#vaultMode") && q("#vaultMode").textContent) || "";
+if (cloudConfigured) {
+  if (!modeText.includes("Cloud sync")) fail(`cloud build but vault mode badge does not say cloud sync: "${modeText}"`);
+  ok(`vault mode badge (cloud build): "${modeText}"`);
+} else {
+  if (!modeText.includes("Local-only")) fail(`local build but vault mode badge does not say Local-only: "${modeText}"`);
+  ok(`vault mode badge (local build): "${modeText}" — cloud correctly reported as not configured`);
+}
+
+// ---- End-to-end vault flow (mobile layout behaviour, no glitches) ----
+// Folder opens
+doc.querySelector("#folderGrid .folder-card").click();
+if (q("#folderView").classList.contains("hidden")) fail("folder did not open");
+if (!q("#folderName").textContent.trim()) fail("folder view has no name");
+ok(`folder opens ("${q("#folderName").textContent.trim()}")`);
+
+// Add a note inside the folder
+doc.querySelector('#folderView [data-add="note"]').click();
+if (q("#itemModal").classList.contains("hidden")) fail("add-note panel did not open");
+q("#fTitle").value = "Test note";
+q("#fBody").value = "hello world";
+q("#itemSave").click();
+if (!q("#itemModal").classList.contains("hidden")) fail("add-note panel did not close after save");
+if (!doc.querySelector("#folderItems .item-row")) fail("saved note did not appear in the folder");
+ok("note added and listed in the folder");
+
+// Open the note in the full-screen viewer
+doc.querySelector("#folderItems .item-row").click();
+if (q("#viewer").classList.contains("hidden")) fail("file viewer did not open");
+if (!q("#viewerBody").textContent.includes("hello world")) fail("viewer did not show the note text");
+ok("full-screen viewer opens the note");
+
+// Edit from the viewer: viewer must close and the edit panel must open
+// directly in front (no Back press needed).
+q("#viewerEdit").click();
+if (!q("#viewer").classList.contains("hidden")) fail("viewer did not close when Edit was clicked");
+if (q("#itemModal").classList.contains("hidden")) fail("edit panel did not open from the viewer");
+if (q("#itemModalTitle").textContent !== "Edit note") fail(`edit panel title wrong: "${q("#itemModalTitle").textContent}"`);
+if (q("#fTitle").value !== "Test note") fail("edit panel did not load the note title");
+q("#fTitle").value = "Test note edited";
+q("#itemSave").click();
+if (!q("#itemModal").classList.contains("hidden")) fail("edit panel did not close after save");
+if (!doc.querySelector("#folderItems .item-row").textContent.includes("Test note edited")) fail("edited note title did not appear");
+ok("Edit from the viewer switches straight to the edit panel and saves");
+
+// Logout returns to the blog
+q("#vaultLogout").click();
+if (q("#vaultApp").classList.contains("hidden") === false) fail("vault still visible after logout");
+if (q("#blogApp").classList.contains("hidden")) fail("blog did not return after logout");
+if (!doc.querySelectorAll("#view .card").length) fail("blog did not render after logout");
+ok("logout returns to the blog");
+
+// Social share links point at the live URL
+
+const socialBtn = [...doc.querySelectorAll(".nav-btn")].find((b) => b.dataset.nav === "social");
+socialBtn.click();
+const hrefs = [...doc.querySelectorAll(".social-logo")].map((a) => a.getAttribute("href") || "copy-link-button");
+if (!hrefs.some((h) => h.includes("oxomic.vercel.app"))) fail("no social share link points at oxomic.vercel.app");
+ok(`social share links use oxomic.vercel.app (${hrefs.join(" | ")})`);
+
+// ---- Encryption round-trip (Node webcrypto, throwaway password) ----
+// The same src/crypto.js that ships in dist/ is evaluated in a sandbox
+// with Node's WebCrypto, so the real encrypt/decrypt code is exercised.
+const sandbox = {
+  window: {},
+  crypto: webcrypto,
+  btoa: (s) => Buffer.from(s, "latin1").toString("base64"),
+  atob: (s) => Buffer.from(s, "base64").toString("latin1"),
+  TextEncoder, TextDecoder,
+};
+vm.createContext(sandbox);
+vm.runInContext(readFileSync(join(dist, "crypto.js"), "utf8"), sandbox);
+const C = sandbox.window.OxomicCrypto;
+if (!C) fail("crypto helpers did not load");
+
+const sampleVault = { folders: [{ id: "f1", name: "Notes" }], items: [{ id: "i1", type: "note", title: "hello", body: "secret note" }] };
+const envelope = await C.encryptJson("throwaway-password", null, sampleVault);
+const back = await C.decryptJson("throwaway-password", envelope);
+if (JSON.stringify(back.value) !== JSON.stringify(sampleVault)) fail("crypto JSON round-trip mismatch");
+ok("encryption round-trip: vault JSON envelope decrypts back exactly");
+
+let wrongFailed = false;
+try { await C.decryptJson("wrong-password", envelope); } catch { wrongFailed = true; }
+if (!wrongFailed) fail("decryption with the wrong password did not fail");
+ok("decryption with the wrong password fails");
+
+const fileKey = await C.deriveKey("throwaway-password", C.b64decode(back.saltB64));
+const fileData = new Uint8Array([0, 1, 2, 127, 250, 255]);
+const encFile = await C.encryptFileBytes(fileKey, fileData);
+const decFile = await C.decryptFileBytes(fileKey, encFile.iv, encFile.ct);
+if (Buffer.compare(Buffer.from(decFile), Buffer.from(fileData)) !== 0) fail("file bytes round-trip mismatch");
+ok("encryption round-trip: file bytes decrypt back exactly");
+
+if (pageErrors.length) fail(`page/script errors during the run: ${pageErrors.join(" | ")}`);
+ok("no page or script errors during the run");
+
+console.log("[smoke] ALL CHECKS PASSED");

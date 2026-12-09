@@ -1,0 +1,14 @@
+{
+  "description": "Oxomic — a mobile-first world & finance blog.",
+  "devDependencies": {
+    "jsdom": "^24.0.0"
+  },
+  "name": "oxomic",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node scripts/smoke.mjs"
+  },
+  "type": "module",
+  "version": "1.0.0"
+}
